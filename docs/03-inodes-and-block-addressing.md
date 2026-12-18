@@ -23,13 +23,13 @@ In the code:
 
 ```cpp
 struct inode {
-    bool           type;                              // FILE (0) or DIR (1)
+    bool           type;                              // TYPE_FILE or TYPE_DIR
     unsigned short inodeID;
     int            fileSize;
     int            cntItem;    // directory: number of entries; file: number of blocks
     time_t         createTime;
     int            directBlockAddr[DIRECT_BLOCK_NUM]; // 10 direct pointers
-    int            indirectBlockAddr;                 // 1 single-indirect pointer
+    int            indirectBlockAddr;                 // 1 single-indirect pointer, or -1
 };
 ```
 
@@ -37,13 +37,13 @@ struct inode {
 
 | Field | Meaning | Example |
 |---|---|---|
-| `type` | Whether this is a regular file or a directory. It decides how the data blocks are interpreted. | `FILE` |
+| `type` | Whether this is a regular file or a directory. It decides how the data blocks are interpreted. | `TYPE_FILE` |
 | `inodeID` | The inode's number: its index in the inode table. | `5` |
 | `fileSize` | The file's size in bytes. Directories start at 0. | `3072` |
 | `cntItem` | For a file, the number of data blocks. For a directory, the number of entries, including `.` and `..`. | `3` |
-| `createTime` | A `time_t` timestamp, shown by the `dir` command. | `17/05/22 03:46:36` |
-| `directBlockAddr[10]` | The disk addresses of the first 10 data blocks. | `[addrA, addrB, addrC, 0, ...]` |
-| `indirectBlockAddr` | The address of a block that holds further block addresses (section 3.4). | unused for small files |
+| `createTime` | A `time_t` timestamp, shown by the `dir` command. | `2026-12-18 18:59:58` |
+| `directBlockAddr[10]` | The disk addresses of the first 10 data blocks. Unused slots hold `-1`. | `[addrA, addrB, addrC, -1, ...]` |
+| `indirectBlockAddr` | The address of a block that holds further block addresses (section 3.4). | `-1` for small files |
 
 ## 3.2 Finding an inode
 
@@ -124,17 +124,18 @@ The indirect block is an ordinary 1 KB data block. Each block address is a 4-byt
 ### How the code reaches block *n* of a file
 
 ```cpp
-int getBlockAddr(inode currInode, int num)
+int getBlockAddr(const inode& node, int n)
 {
-    if (num < DIRECT_BLOCK_NUM)                 // blocks 0 to 9: read the inode
-        return currInode.directBlockAddr[num];
-    else {                                      // block 10 and up: go through the indirect block
-        num -= DIRECT_BLOCK_NUM;                //   position inside the indirect block
-        int blockAddr;
-        fs.seekg(currInode.indirectBlockAddr + 4 * num, ios::beg);
-        fs.read((char*)&blockAddr, 4);          //   read one 4-byte address
-        return blockAddr;
-    }
+    // Blocks 0 to 9: the address is stored in the inode itself.
+    if (n < DIRECT_BLOCK_NUM)
+        return node.directBlockAddr[n];
+
+    // Block 10 and beyond: read the address from the indirect block.
+    int k = n - DIRECT_BLOCK_NUM;
+    int blockAddr;
+    fs.seekg(node.indirectBlockAddr + k * ADDR_SIZE, ios::beg);
+    fs.read((char*)&blockAddr, ADDR_SIZE);   // one 4-byte address
+    return blockAddr;
 }
 ```
 
@@ -210,26 +211,35 @@ Creating a 12 KB file (`createFile` with size 12):
 
 The thirteenth block is the cost of indirection: the indirect block holds no file data, only addresses.
 
-`addFile()` does exactly this:
+File creation asks for the blocks one at a time with `allocBlock(node, i)`, the mirror image of `getBlockAddr`:
 
 ```cpp
-if (blockcnt <= DIRECT_BLOCK_NUM) {
-    for (int i = 0; i < blockcnt; i++)                    // small file: direct only
-        newinode.directBlockAddr[i] = balloc();
-} else {
-    for (int i = 0; i < DIRECT_BLOCK_NUM; i++)            // fill the 10 direct pointers
-        newinode.directBlockAddr[i] = balloc();
-    int indirectBlockAddr = balloc();                     // one block for addresses
-    newinode.indirectBlockAddr = indirectBlockAddr;
-    for (int i = 0; i < blockcnt - DIRECT_BLOCK_NUM; i++) {
-        int storeBlockAddr = balloc();                    // a data block...
-        fs.seekp(indirectBlockAddr + i * 4, ios::beg);
-        fs.write((const char*)&storeBlockAddr, 4);        // ...recorded in the indirect block
+int allocBlock(inode& node, int n)
+{
+    int blockAddr = balloc();
+
+    if (n < DIRECT_BLOCK_NUM)
+    {
+        node.directBlockAddr[n] = blockAddr;
+        return blockAddr;
     }
+
+    // First block past the direct pointers: create the indirect block.
+    if (node.indirectBlockAddr == -1)
+    {
+        node.indirectBlockAddr = balloc();
+        bclear(node.indirectBlockAddr);
+    }
+
+    // Record the new block's address in slot n - 10 of the indirect block.
+    int k = n - DIRECT_BLOCK_NUM;
+    fs.seekp(node.indirectBlockAddr + k * ADDR_SIZE, ios::beg);
+    fs.write((const char*)&blockAddr, ADDR_SIZE);
+    return blockAddr;
 }
 ```
 
-(The real function also writes each data block's contents with `bwrite`; that line is omitted here for clarity.)
+The indirect block is only created when a file actually reaches its eleventh block. Before allocating anything, the program checks that enough blocks are free, using `blocksNeeded()`, which adds 1 for the indirect block whenever a file needs more than 10 data blocks. That is why `createFile` with size 12 reports "13 blocks".
 
 ## Check your understanding
 

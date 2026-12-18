@@ -56,35 +56,33 @@ flowchart TB
     D2 -. "'..'" .-> R
 ```
 
-Here is how `addDir()` builds a new directory's first block:
+Here is how `addDir()` gives a new directory its first two entries:
 
 ```cpp
-tmpItem.inodeAddr = lastInodeAddr;           // the parent's inode
-strcpy(tmpItem.itemname, "..");              // entry 0: ".."
-... write at blockAddr
+int inodeAddr = ialloc();
+writeInode(inodeAddr, newInode(TYPE_DIR, inodeAddr));
+addEntry(inodeAddr, "..", parentAddr);   // entry 0: parent
+addEntry(inodeAddr, ".", inodeAddr);     // entry 1: itself
 
-tmpItem.inodeAddr = inodeAddr;               // this directory's own inode
-strcpy(tmpItem.itemname, ".");               // entry 1: "."
-... write at blockAddr + 32
+addEntry(parentAddr, name, inodeAddr);   // and the parent gets an entry for the new directory
 ```
 
-(Simplified: the code sets the characters one by one.)
+The root is the one directory with no parent, so its `..` points to itself.
 
 ## 4.3 Finding entry *i* of a directory
 
 Entry *i* lives in the directory's block *i* / 32, at offset (*i* mod 32) x 32:
 
 ```cpp
-int getDirAddr(inode currInode, int num)
+int getDirAddr(const inode& dir, int i)
 {
-    if (num < 320) {                        // 10 direct blocks x 32 entries
-        int blocknum = num / 32;            // which block
-        int offset   = num % 32;            // which slot in that block
-        return currInode.directBlockAddr[blocknum] + offset * 32;
-    }
-    ... // beyond 320 entries: go through the indirect block
+    int block  = i / ENTRIES_PER_BLOCK;   // which block of the directory
+    int offset = i % ENTRIES_PER_BLOCK;   // which slot in that block
+    return getBlockAddr(dir, block) + offset * DIR_ENTRY_SIZE;
 }
 ```
+
+`getBlockAddr` is the same function a file uses (chapter 3), so a directory past 320 entries reaches its later blocks through the indirect block exactly as a large file does.
 
 **Worked example: entry 70.** Block 70 / 32 = **2**, slot 70 mod 32 = **6**, so the entry is at `directBlockAddr[2] + 192`.
 
@@ -97,17 +95,48 @@ int getDirAddr(inode currInode, int num)
 
 ### Adding an entry
 
-A new entry always goes at the end, at index `cntItem`. When that index is a multiple of 32, the current block is full, so `addDir()` allocates a fresh block first:
+A new entry always goes at the end, at index `cntItem`. When that index is a multiple of 32, the last block is full, so `addEntry()` gives the directory a fresh block first:
 
 ```mermaid
 flowchart TD
-    S["New entry for a directory"] --> I["cntItem++<br/>index = cntItem - 1"]
-    I --> F{"index is a multiple of 32?<br/>(current block full)"}
-    F -- no --> W["Write at directBlockAddr[index/32] + (index mod 32) x 32"]
-    F -- yes --> B["balloc() a new block<br/>store it in directBlockAddr[index/32]"]
+    S["New entry for a directory"] --> I["index = cntItem"]
+    I --> F{"index is a multiple of 32?<br/>(last block full)"}
+    F -- no --> W["Write the entry at getDirAddr(dir, index)"]
+    F -- yes --> B["allocBlock(): a new, zeroed block<br/>becomes block index / 32 of the directory"]
     B --> W
-    W --> U["Write the parent inode back to disk"]
+    W --> U["cntItem++<br/>write the directory's inode back to disk"]
 ```
+
+```cpp
+void addEntry(int dirInodeAddr, const string& name, int inodeAddr)
+{
+    inode dir = readInode(dirInodeAddr);
+    int index = dir.cntItem;
+
+    // The last block is full: give the directory a new, empty block.
+    if (index % ENTRIES_PER_BLOCK == 0)
+        bclear(allocBlock(dir, index / ENTRIES_PER_BLOCK));
+
+    DirItem item{};
+    strncpy(item.itemname, name.c_str(), MAX_NAME_SIZE - 1);
+    item.inodeAddr = inodeAddr;
+    writeEntry(dir, index, item);
+
+    dir.cntItem++;
+    writeInode(dirInodeAddr, dir);
+}
+```
+
+### Removing an entry
+
+Deleting from the middle of the table would leave a hole. `removeEntry()` keeps the table packed by moving the **last** entry into the gap, so entries 0 to `cntItem - 1` are always in use:
+
+```
+  before deleting "b":   [ .. | . | a | b | c | d ]     cntItem = 6
+  move "d" into slot 3:  [ .. | . | a | d | c ]         cntItem = 5
+```
+
+The order of names changes, but a directory makes no promise about order, so nothing is lost. If removing the entry empties the directory's last block, that block goes back to the free list.
 
 ### How many entries can a directory hold?
 
@@ -125,17 +154,18 @@ A **path** names an item by the directories leading to it.
 `formatPath()` turns every path into one standard form: absolute, and ending in `/`. A relative path gets the current directory, from `pwd()`, stuck on the front:
 
 ```cpp
-string formatPath(string path)
+string formatPath(const string& path)
 {
-    if (path[0] != '/')          // relative
-        path = pwd() + path;     //   "file1" in /dir1/  ->  "/dir1/file1"
-    if (path.back() != '/')
-        path.append("/");        //   "/dir1/file1"      ->  "/dir1/file1/"
-    return path;
+    string result = path;
+    if (result.empty() || result[0] != '/')
+        result = pwd() + result;           // "file1" in /dir1/  ->  "/dir1/file1"
+    if (result.back() != '/')
+        result += '/';                     // "/dir1/file1"      ->  "/dir1/file1/"
+    return result;
 }
 ```
 
-(Simplified from the original, which handles the two cases in separate branches.)
+`splitPath()` then cuts the result at each `/` into a list of components: `/dir1/file1/` becomes `["dir1", "file1"]`.
 
 | Input | Current directory | After `formatPath` |
 |---|---|---|
@@ -179,24 +209,35 @@ Step by step, in terms of the disk:
         entry 2  "file1"   match, a FILE ->  path finished, return its inode address
 ```
 
-`getPathInodeAddr()` implements this **recursively**: it handles the first component, then calls itself on the rest of the path, starting from the inode it just found. A helper, `check()`, reports whether only one component is left, which is when the search should stop.
+`getPathInodeAddr()` implements this as a simple loop over the components, starting at the root:
 
 ```cpp
-for (int i = 0; i < currInode.cntItem; i++) {
-    DirItem tmpItem;
-    fs.seekg(getDirAddr(currInode, i), ios::beg);
-    fs.read((char*)&tmpItem, sizeof(DirItem));        // read entry i
-    if (string(tmpItem.itemname) == nextpath) {        // name matches
-        if (it is a file and this is the last component)
-            return tmpItem.inodeAddr;                  // found it
-        if (it is a directory)
-            return getPathInodeAddr(rest of path, tmpItem.inodeAddr, ...);  // go deeper
+static int walk(const vector<string>& parts, size_t count)
+{
+    int current = rootInodeAddr();
+    for (size_t i = 0; i < count; i++)
+    {
+        inode dir = readInode(current);
+        if (dir.type != TYPE_DIR)
+            return -1;                      // a file cannot contain anything
+        int index = findEntry(dir, parts[i]);
+        if (index == -1)
+            return -1;                      // no such name: "path not found"
+        current = readEntry(dir, index).inodeAddr;
     }
+    return current;
 }
-return -1;                                             // not found: "path error"
+
+int getPathInodeAddr(const string& path)
+{
+    vector<string> parts = splitPath(formatPath(path));
+    return walk(parts, parts.size());
+}
 ```
 
-(Condensed. The full function has separate branches for each command, which share this same loop.)
+Notice that `.` and `..` need no special code. They are ordinary entries in every directory, so `findEntry(dir, "..")` finds the parent like any other name. A path such as `/dir1/sub/../file1/` simply steps into `sub` and then back out through its `..` entry.
+
+Commands that **create** or **delete** something use a second function, `resolveParent()`. It walks every component except the last, returning the parent directory and the final name separately: for `/dir1/notes.txt` it returns dir1's inode and the name `notes.txt`.
 
 ### Cost
 
@@ -215,16 +256,18 @@ Other checks happen in `addFile()` and `addDir()`:
 
 | Problem | Message |
 |---|---|
-| Name of 28 characters or more | `name is too long` |
-| Name already used in that directory | `has the same name` |
+| Name of 28 characters or more | `name is too long (maximum 27 characters)` |
+| Name already used in that directory | `'notes.txt' already exists` |
+| Directory name with other characters | `invalid name: use letters and digits only` |
+| File name breaking the rule above | `invalid name: use letters and digits, with an optional extension such as notes.txt` |
 
 ## 4.7 The working directory
 
 The program keeps the inode address of the **current working directory** in a global variable, `currDirInodeAddr`. It starts at the root.
 
-- `cd(path)` resolves the path and sets `currDirInodeAddr` to the result, or prints `path error` if it cannot be found.
-- `pwd()` rebuilds the full path text, for example `/dir1/`, which the shell shows as its prompt.
-- `deleteDir` refuses to delete the directory you are standing in, with the message `can't delete the current working path`.
+- `cd(path)` resolves the path and sets `currDirInodeAddr` to the result, or prints `path not found` if it cannot be found.
+- `pwd()` rebuilds the full path text, for example `/dir1/`, which the shell shows in its prompt, `ufs:/dir1/>`. It climbs from the working directory to the root through each `..` entry, looking up each directory's name in its parent on the way.
+- `deleteDir` refuses to delete the directory you are standing in, or any directory above it, with the message `cannot delete the current directory or one of its parents`. Deleting a parent would leave the working directory cut off from the tree.
 
 ## Check your understanding
 

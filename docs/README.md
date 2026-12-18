@@ -1,6 +1,6 @@
 # Technical Guide
 
-This guide explains how the file system in this repository works, starting from first principles. Each chapter covers the theory behind one part of a Unix-style file system and then shows how `OS_UnixFS.cpp` implements it, with worked examples that can be checked against the running program.
+This guide explains how the file system in this repository works, starting from first principles. Each chapter covers the theory behind one part of a Unix-style file system and then shows how the code in [`src/`](../src) implements it, with worked examples that can be checked against the running program.
 
 No prior knowledge of file systems is assumed. Familiarity with C++ structs, arrays and binary file I/O helps for the implementation sections.
 
@@ -62,3 +62,5 @@ A [glossary](#glossary) of terms follows below.
 | **Internal fragmentation** | Space wasted inside a block when a file does not fill its last block. |
 | **External fragmentation** | Free space split into scattered pieces, so a file's blocks cannot sit together. |
 | **Disk image** | An ordinary file that holds the bytes of a whole virtual disk. Here, `ufs.sys`. |
+| **Magic number** | A fixed value stored in the superblock so a program can recognise a valid disk image. Here, `0x55465331`. |
+| **Orphan** | An inode or block marked as used that no directory entry leads to. |

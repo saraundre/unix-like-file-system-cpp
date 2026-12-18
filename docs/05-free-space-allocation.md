@@ -55,10 +55,11 @@ The two allocation functions use the simplest possible policy, **first fit**: sc
 int ialloc()                              // allocate an inode
 {
     for (int i = 0; i < INODE_NUM; i++)
-        if (inodeBmp[i] == false) {       // first free inode
+        if (!inodeBmp[i])                 // first free inode
+        {
             inodeBmp[i] = true;           // mark it used
             sb.freeInodeNum--;            // update the superblock count
-            return i * INODE_SIZE + sb.inodeBlockStartAddr;   // its disk address
+            return sb.inodeBlockStartAddr + i * INODE_SIZE;   // its disk address
         }
     return -1;                            // none free
 }
@@ -66,10 +67,11 @@ int ialloc()                              // allocate an inode
 int balloc()                              // allocate a block
 {
     for (int i = 0; i < BLOCK_NUM; i++)
-        if (blockBmp[i] == false) {
+        if (!blockBmp[i])
+        {
             blockBmp[i] = true;
             sb.freeBlockNum--;
-            return i * BLOCK_SIZE + sb.dataBlockStartAddr;
+            return i * BLOCK_SIZE;        // block i starts at byte i x 1,024
         }
     return -1;
 }
@@ -97,16 +99,27 @@ The bitmap works in **indexes** (0, 1, 2, ...); the rest of the code works in **
   inode:  address = inodeBlockStartAddr + index x 128
           index   = (address - inodeBlockStartAddr) / 128
 
-  block:  address = dataBlockStartAddr  + index x 1,024
-          index   = (address - dataBlockStartAddr)  / 1,024
+  block:  address = index x 1,024
+          index   = address / 1,024
 ```
+
+Blocks are numbered from the very start of the disk, metadata included, so block *i* simply starts at byte *i* x 1,024. Block 147, the first one handed out after formatting, starts at byte 150,528.
 
 The deletion code uses the second form to find which bitmap entry to clear:
 
 ```cpp
-int cnt = (blockAddr - sb.dataBlockStartAddr) / BLOCK_SIZE;
-blockBmp[cnt] = false;
+void bfree(int blockAddr)
+{
+    int index = blockAddr / BLOCK_SIZE;
+    if (index >= METADATA_BLOCKS && blockBmp[index])   // never free metadata
+    {
+        blockBmp[index] = false;
+        sb.freeBlockNum++;
+    }
+}
 ```
+
+The guard is a small safety net: whatever address it is given, `bfree` will never mark the superblock, a bitmap or the inode table as free, and freeing the same block twice cannot push the free count too high.
 
 ### Cost of first fit
 
@@ -120,16 +133,20 @@ On a disk with billions of blocks a linear scan would be far too slow. Real syst
 
 ## 5.5 Checking before allocating
 
-Allocation is only attempted once the request is known to fit. `addFile()` checks the superblock counts first:
+Allocation is only attempted once the request is known to fit. File creation checks the superblock counts first:
 
 ```cpp
-if (sb.freeBlockNum < ((size + BLOCK_SIZE - 1) / BLOCK_SIZE) || sb.freeInodeNum == 0) {
-    cout << "no enough space" << endl;
-    return false;
+int blocks = blocksFor(size);                     // data blocks, rounded up
+int needed = blocksNeeded(blocks)                 // + 1 if an indirect block is needed
+           + entryBlocksNeeded(readInode(parentAddr));   // + 1 if the parent directory is full
+if (sb.freeBlockNum < needed || sb.freeInodeNum == 0)
+{
+    printError("not enough free space");
+    return -1;
 }
 ```
 
-`(size + BLOCK_SIZE - 1) / BLOCK_SIZE` is the standard integer trick for **dividing and rounding up**: a 2,500-byte file gives (2,500 + 1,023) / 1,024 = 3 blocks.
+`blocksFor` uses the standard integer trick for **dividing and rounding up**, `(size + BLOCK_SIZE - 1) / BLOCK_SIZE`: a 2,500-byte file gives (2,500 + 1,023) / 1,024 = 3 blocks. The other two terms count the hidden costs: an indirect block for files over 10 blocks, and a new entry block when the parent directory's last block is full.
 
 Checking first means a file is never left half-created because the disk ran out part-way through.
 
@@ -179,7 +196,7 @@ Because every block of a file is reached through its own pointer (chapter 3), th
 <summary>Answers</summary>
 
 1. Indexes 0 to 145 are metadata and 146 holds the root directory's entries, so the first new block is index **147**.
-2. 5,000 bytes needs (5,000 + 1,023) / 1,024 = 5 blocks. Only 4 are free, so the program prints **`no enough space`** and creates nothing.
+2. 5,000 bytes needs (5,000 + 1,023) / 1,024 = 5 blocks. Only 4 are free, so the program prints **`not enough free space`** and creates nothing.
 3. **Yes.** Only the bitmap flags change. The bytes remain until the blocks are reused.
 
 </details>

@@ -94,7 +94,7 @@ Each extension below teaches one more idea from real systems.
 
 | Extension | What it involves | What it teaches |
 |---|---|---|
-| **Reading and writing real content** | Commands to write user text into a file's blocks and read it back with `bprint()` | The data path through `getBlockAddr()` |
+| **Writing real content** | A command that stores text typed by the user, instead of generated text; `cat` already reads it back | The write path through `allocBlock()`, and growing a file that already exists |
 | **Double-indirect pointer** | One more inode field; a block of addresses of address blocks | Multi-level indexing; files up to about 64 MB |
 | **Packed bitmaps** | One bit per entry using shifts and masks | Bit manipulation; 8x smaller bitmaps |
 | **Next-fit allocation** | Remember where the last search ended | Allocation policy and locality |

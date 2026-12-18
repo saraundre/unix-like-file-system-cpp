@@ -145,7 +145,7 @@ flowchart LR
         K["Kernel file system code"] --> HW[("Physical disk")]
     end
     subgraph This["This project"]
-        P["OS_UnixFS.cpp"] -->|"seekg / seekp<br/>read / write"| IMG[("ufs.sys<br/>16 MB file")]
+        P["ufs.exe"] -->|"seekg / seekp<br/>read / write"| IMG[("ufs.sys<br/>16 MB file")]
     end
 ```
 

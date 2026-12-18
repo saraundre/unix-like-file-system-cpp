@@ -35,12 +35,16 @@ Two pairs of operations do all the work:
 | `seekp(pos)` | Move the **put** (write) position to byte `pos` |
 | `write(ptr, n)` | Write `n` bytes from memory at `ptr` |
 
-Reading inode number 5 from the image is then two lines:
+Reading an inode from the image is then two lines. This is `readInode()`:
 
 ```cpp
-inode node;
-fs.seekg(sb.inodeBlockStartAddr + 5 * INODE_SIZE, ios::beg);   // jump to byte 19,072
-fs.read((char*)&node, sizeof(inode));                           // copy it into the struct
+inode readInode(int inodeAddr)
+{
+    inode node;
+    fs.seekg(inodeAddr, ios::beg);           // inode 5: byte 18,432 + 5 x 128 = 19,072
+    fs.read((char*)&node, sizeof(inode));    // copy it into the struct
+    return node;
+}
 ```
 
 ```
@@ -61,7 +65,9 @@ The struct is copied **as raw bytes**, in the exact layout the compiler gives it
 flowchart TD
     S["Program starts"] --> O{"Can ufs.sys<br/>be opened?"}
     O -- yes --> R1["Read the superblock from byte 0"]
-    R1 --> R2["Read the inode bitmap<br/>from inodeBmpStartAddr"]
+    R1 --> M{"Magic number<br/>is 0x55465331?"}
+    M -- no --> C2
+    M -- yes --> R2["Read the inode bitmap<br/>from inodeBmpStartAddr"]
     R2 --> R3["Read the block bitmap<br/>from blockBmpStartAddr"]
     R3 --> R4["Set the working directory to the root"]
     O -- no --> C1["Create an empty ufs.sys"]
@@ -70,6 +76,8 @@ flowchart TD
     C2 --> L
 ```
 
+The magic number check protects against a damaged or unrelated file called `ufs.sys`: without it, the program would treat whatever bytes it found as a superblock and bitmaps.
+
 Notice that only the **superblock and the two bitmaps** are loaded into memory. Inodes and directory entries stay on disk and are read only when needed. This is how real file systems behave too: the disk can be far larger than memory, so only the small, frequently-used metadata is kept in RAM.
 
 ## 7.4 Keeping memory and disk in step
@@ -77,10 +85,16 @@ Notice that only the **superblock and the two bitmaps** are loaded into memory. 
 The bitmaps and superblock exist twice: in memory, where allocation changes them, and on disk, where they must be saved. After every operation the program writes all three back:
 
 ```cpp
-updateSuperBlock();   // superblock -> byte 0
-updateInodeBmp();     // 1,024-byte inode bitmap -> inodeBmpStartAddr
-updateBlockBmp();     // 16,384-byte block bitmap -> blockBmpStartAddr
+void saveMetadata()
+{
+    updateSuperBlock();   // superblock -> byte 0
+    updateInodeBmp();     // 1,024-byte inode bitmap -> inodeBmpStartAddr
+    updateBlockBmp();     // 16,384-byte block bitmap -> blockBmpStartAddr
+    fs.flush();           // push buffered bytes out to the file
+}
 ```
+
+The `flush()` matters. A C++ file stream keeps recent writes in a buffer in memory; flushing hands them to the operating system, so they reach `ufs.sys` even if the program is killed a moment later.
 
 This is a **write-through** policy: the disk copy is updated as soon as the memory copy changes. It costs about 17 KB of writing per operation but means the disk is never far behind. The alternative, **write-back**, delays writes and groups them, which is faster but risks losing more on a crash.
 
@@ -89,13 +103,13 @@ This is a **write-through** policy: the disk copy is updated as soon as the memo
 Creating a file is not one write. It is a sequence of separate writes to different places (chapter 6.2):
 
 ```
-  1. data blocks          (file contents)
+  1. data blocks          (file contents, and the indirect block if any)
   2. inode                (in the inode table)
   3. directory entry      (in the parent's block)
   4. parent inode         (cntItem + 1)
   5. superblock           (free counts)
-  6. block bitmap         (blocks marked used)
-  7. inode bitmap         (inode marked used)
+  6. inode bitmap         (inode marked used)
+  7. block bitmap         (blocks marked used)
 ```
 
 If power fails, or the program is killed, between two of these writes, the disk is left **inconsistent**: some structures say one thing and others say another. Working out what each crash point leaves behind is the core of file system reliability:
